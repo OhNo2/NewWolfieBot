@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 import importlib.util; import subprocess
 from urllib.parse import quote
 import httpx
+from wolfie_calendar_sync_discord import sync_shift_calendars_async
 
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -53,7 +54,7 @@ for event in gc:
     print(event)
 print("done")
 
-version = f'1.4.13'
+version = f'1.5.0'
 signature = f'James D. Boglioli'
 name = "Alpha Wolf"
 Project_Maintainer = "James Boglioli (James.Boglioli@StonyBrook.edu)"
@@ -115,6 +116,7 @@ async def on_ready(): #Has error handling
         else: print("This is a DEV environment")
         if gcal.iterate_events.is_running() == False: gcal.iterate_events.start()
         if gcal.timeoff.is_running() == False: gcal.timeoff.start()
+        if wolfie_calendar_sync.is_running() == False: wolfie_calendar_sync.start()
         if delete_old_sheets.is_running() == False: delete_old_sheets.start(datastore,datastore_output)
         server = bot.get_guild(901724465476546571)
         await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name=f"The Wolfie Team"))
@@ -412,7 +414,8 @@ class utils:
         timecheck1 = await utils.TimeCheck('3:00am','3:15am')
         timecheck2 = await utils.TimeCheck('4:00am','4:15am')
         timecheck3 = await utils.TimeCheck('12:00am','12:15am')
-        if timecheck1 == False and timecheck2 == False and timecheck3 == False:
+        timecheck4 = await utils.TimeCheck('2:00am','2:15am')
+        if timecheck1 == False and timecheck2 == False and timecheck3 == False and timecheck4 == False:
             print("Looking For Updates...")
             nl = '\n'
             qint = random.randint(1,2000)
@@ -449,6 +452,29 @@ def col_letter_to_index(col_letter: str) -> int:
     for char in col_letter:
         index = index * 26 + (ord(char) - ord('A') + 1)
     return index - 1  # 0-based index
+
+@tasks.loop(minutes=15)
+async def wolfie_calendar_sync():
+    today = datetime.now().strftime("%m/%d/%Y")
+    timecheck = await utils.TimeCheck('2:00am','2:15am')
+    if DEV_TOKEN != "False": timecheck = True
+    if timecheck == True:
+        try:
+            print("Starting Wolfie calendar synchronization...")
+            results = await sync_shift_calendars_async()
+            total_created = sum(result.created for result in results)
+            total_deleted = sum(result.deleted for result in results)
+            print(f"Wolfie calendar sync completed. "
+                f"Calendars processed: {len(results)} | "
+                f"Events created: {total_created} | "
+                f"Events deleted: {total_deleted}"
+            )
+        except Exception: 
+            await utils.ErrorHandler(Exception,"Main Loop (iterate_events)")
+
+@wolfie_calendar_sync.before_loop
+async def before_wolfie_calendar_sync():
+    await bot.wait_until_ready()
 
 @tasks.loop(minutes=15)
 async def delete_old_sheets(spreadsheet: pygsheets.Spreadsheet, long_term_ws: pygsheets.Worksheet, days_old=90):
@@ -1576,6 +1602,7 @@ class WolfieAutomation:
             print("New shift signups cleared")
         except:
             pass
+    
 #OLD ON READY
 #x = 1
 #    date = "1"
