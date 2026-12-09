@@ -54,7 +54,7 @@ for event in gc:
     print(event)
 print("done")
 
-version = f'1.5.0'
+version = f'1.5.1'
 signature = f'James D. Boglioli'
 name = "Alpha Wolf"
 Project_Maintainer = "James Boglioli (James.Boglioli@StonyBrook.edu)"
@@ -611,306 +611,1025 @@ class gcal:
 
     @tasks.loop(minutes=15)
     async def iterate_events():
+        """
+        Synchronizes SCHEDULE with Google Calendar.
+        Performance improvements:
+        - One bulk read of the schedule.
+        - Batched contiguous spreadsheet writes.
+        - Separate rate limiters for Sheets reads, Sheets writes,
+          and Calendar requests.
+        - Synchronous Google API calls run in worker threads.
+        - Completed rows are queued and deleted only after processing.
+        - Deletions occur from bottom to top to preserve row positions.
+        Requester satisfaction emails have been removed.
+        """
+        # ============================================================
+        # RATE LIMITER
+        # ============================================================
+        class AsyncRateLimiter:
+            def __init__(self, requests_per_minute):
+                self.interval = 60.0 / requests_per_minute
+                self.lock = asyncio.Lock()
+                self.next_request = 0.0
+            async def acquire(self):
+                async with self.lock:
+                    now = asyncio.get_running_loop().time()
+                    wait_time = self.next_request - now
+                    if wait_time > 0:
+                        await asyncio.sleep(wait_time)
+                    self.next_request = (
+                        asyncio.get_running_loop().time()
+                        + self.interval
+                    )
+        # Conservative initial limits.
+        sheets_read_limiter = AsyncRateLimiter(30)
+        sheets_write_limiter = AsyncRateLimiter(30)
+        calendar_limiter = AsyncRateLimiter(30)
+        async def sheets_read(function, *args, **kwargs):
+            await sheets_read_limiter.acquire()
+            return await asyncio.to_thread(
+                lambda: function(*args, **kwargs)
+            )
+        async def sheets_write(function, *args, **kwargs):
+            await sheets_write_limiter.acquire()
+            return await asyncio.to_thread(
+                lambda: function(*args, **kwargs)
+            )
+        def google_error_status(error):
+            """Return the HTTP status for a Google API error, if available."""
+            response = getattr(error, "resp", None)
+            status = getattr(response, "status", None)
+            if status is None:
+                status = getattr(error, "status_code", None)
+            try:
+                return int(status) if status is not None else None
+            except (TypeError, ValueError):
+                return None
+        def is_transient_google_error(error):
+            """Identify errors that are reasonable to retry."""
+            status = google_error_status(error)
+            if status in (429, 500, 502, 503, 504):
+                return True
+            # Transport failures can occur before Google returns an HTTP
+            # response. Do not retry arbitrary programming/data exceptions.
+            return isinstance(
+                error,
+                (TimeoutError, ConnectionError, OSError)
+            )
+        def retry_delay(error, attempt_number):
+            """Exponential backoff, honoring Retry-After when available."""
+            response = getattr(error, "resp", None)
+            headers = getattr(response, "headers", {}) or {}
+            retry_after = headers.get("retry-after") or headers.get("Retry-After")
+            if retry_after:
+                try:
+                    return min(60.0, max(1.0, float(retry_after)))
+                except (TypeError, ValueError):
+                    pass
+            return min(32.0, 2.0 ** attempt_number) + random.uniform(0.0, 1.0)
+        async def calendar_call(
+            function,
+            *args,
+            retryable=True,
+            max_retries=4,
+            **kwargs
+        ):
+            """Rate-limited Calendar call with retries for safe operations.
+            Reads are safe to retry. Event creation explicitly disables
+            automatic retries because a timed-out create may already have
+            succeeded and a blind retry could create a duplicate.
+            """
+            attempt = 0
+            while True:
+                await calendar_limiter.acquire()
+                try:
+                    return await asyncio.to_thread(
+                        lambda: function(*args, **kwargs)
+                    )
+                except Exception as error:
+                    if (
+                        not retryable
+                        or not is_transient_google_error(error)
+                        or attempt >= max_retries
+                    ):
+                        raise
+                    attempt += 1
+                    delay = retry_delay(error, attempt)
+                    print(
+                        f"[Calendar retry] {function.__name__} failed "
+                        f"with HTTP {google_error_status(error)}; "
+                        f"retry {attempt}/{max_retries} in {delay:.1f}s."
+                    )
+                    await asyncio.sleep(delay)
+        def calendar_event_matches(event, desired_start, desired_end,
+                                   desired_location, desired_description):
+            """Confirm that the server-side event has all desired fields."""
+            return (
+                event.start == desired_start
+                and event.end == desired_end
+                and (event.location or "") == (desired_location or "")
+                and (event.description or "") == (desired_description or "")
+            )
+        async def update_calendar_event_reliably(
+            event_id,
+            event_obj,
+            desired_start,
+            desired_end,
+            desired_location,
+            desired_description,
+            max_attempts=5
+        ):
+            """Update an event, verify ambiguous outcomes, and retry safely.
+            On a transient update error, re-fetch the event first. If Google
+            applied the update but the response was lost, verification avoids
+            sending the same update again. Otherwise the desired fields are
+            reapplied to the latest event object and retried.
+            """
+            for attempt in range(1, max_attempts + 1):
+                event_obj.start = desired_start
+                event_obj.end = desired_end
+                event_obj.location = desired_location
+                event_obj.description = desired_description
+                try:
+                    await calendar_call(
+                        gc.update_event,
+                        event_obj,
+                        retryable=False
+                    )
+                except Exception as update_error:
+                    if not is_transient_google_error(update_error):
+                        raise
+                    print(
+                        f"[Calendar update] Transient failure for "
+                        f"{event_id} (attempt {attempt}/{max_attempts}): "
+                        f"{update_error}"
+                    )
+                    # A 500/timeout can happen after the server committed
+                    # the change. Read the event before deciding to retry.
+                    try:
+                        current_event = await calendar_call(
+                            gc.get_event, event_id
+                        )
+                    except Exception as verify_error:
+                        print(
+                            f"[Calendar update] Could not verify "
+                            f"{event_id} after the failed update: "
+                            f"{verify_error}. Deferring this row to the "
+                            "next scheduled sync rather than retrying with "
+                            "a potentially stale event object."
+                        )
+                        return False
+                    if calendar_event_matches(
+                        current_event,
+                        desired_start,
+                        desired_end,
+                        desired_location,
+                        desired_description
+                    ):
+                        print(
+                            f"[Calendar update] {event_id} was applied "
+                            "despite the error response; verified."
+                        )
+                        return True
+                    event_obj = current_event
+                    if attempt >= max_attempts:
+                        break
+                    await asyncio.sleep(retry_delay(update_error, attempt))
+                    continue
+                # The API returned success. Confirm the stored event before
+                # allowing the spreadsheet's sync markers to advance.
+                try:
+                    saved_event = await calendar_call(
+                        gc.get_event, event_id
+                    )
+                except Exception as verify_error:
+                    print(
+                        f"[Calendar update] Update returned success for "
+                        f"{event_id}, but verification failed: {verify_error}. "
+                        "Deferring confirmation to the next scheduled sync."
+                    )
+                    return False
+                if calendar_event_matches(
+                    saved_event,
+                    desired_start,
+                    desired_end,
+                    desired_location,
+                    desired_description
+                ):
+                    return True
+                print(
+                    f"[Calendar update] Verification mismatch for "
+                    f"{event_id} (attempt {attempt}/{max_attempts})."
+                )
+                event_obj = saved_event
+                if attempt < max_attempts:
+                    await asyncio.sleep(min(8.0, 2.0 ** attempt))
+            return False
+        # ============================================================
+        # HELPER FUNCTIONS
+        # ============================================================
+        def get_value(row, column_index):
+            if column_index >= len(row):
+                return ""
+            value = row[column_index]
+            if value is None:
+                return ""
+            return str(value)
+        def pad_row(row, length=22):
+            result = list(row)
+            while len(result) < length:
+                result.append("")
+            return result
+        def get_delete_groups(rows_to_delete):
+            """
+            Groups consecutive original spreadsheet row numbers.
+            Returns (starting_row, number_of_rows) in descending order.
+            Example:
+                [8, 9, 14, 21]
+            Returns:
+                [(21, 1), (14, 1), (8, 2)]
+            """
+            if not rows_to_delete:
+                return []
+            sorted_rows = sorted(
+                set(rows_to_delete),
+                reverse=True
+            )
+            groups = []
+            group_start = sorted_rows[0]
+            group_end = sorted_rows[0]
+            for row_number in sorted_rows[1:]:
+                if row_number == group_end - 1:
+                    group_end = row_number
+                else:
+                    number_of_rows = (
+                        group_start - group_end + 1
+                    )
+                    groups.append(
+                        (group_end, number_of_rows)
+                    )
+                    group_start = row_number
+                    group_end = row_number
+            number_of_rows = (
+                group_start - group_end + 1
+            )
+            groups.append(
+                (group_end, number_of_rows)
+            )
+            return groups
+        async def create_calendar_event(
+            title,
+            date,
+            start_time,
+            end_time,
+            signups,
+            description
+        ):
+            """
+            Creates a Google Calendar event using a rate-limited
+            worker-thread call.
+            """
+            if start_time.lower() != "all day":
+                start_time = await utils.ZeropadDatetime(
+                    "T", start_time
+                )
+                end_time = await utils.ZeropadDatetime(
+                    "T", end_time
+                )
+                date = await utils.ZeropadDatetime(
+                    "D", date
+                )
+                start = await utils.DateTimeCombine(
+                    date, start_time
+                )
+                end = await utils.DateTimeCombine(
+                    date, end_time
+                )
+            else:
+                date = await utils.ZeropadDatetime(
+                    "D", date
+                )
+                start = datetime.strptime(
+                    date, "%m/%d/%Y"
+                )
+                end = datetime.strptime(
+                    date, "%m/%d/%Y"
+                )
+            event = Event(
+                title,
+                start,
+                end,
+                location=signups,
+                description=description
+            )
+            created_event = await calendar_call(
+                gc.add_event,
+                event,
+                retryable=False
+            )
+            event_id = created_event.event_id
+            print(
+                f"Calendar event created: {title} ({event_id})"
+            )
+            return event_id
+        # ============================================================
+        # MAIN FUNCTION
+        # ============================================================
+        opencloud_client = None
         try:
             print("Starting Search...")
-            nl = '\n'
+            nl = "\n"
             today = datetime.now().strftime("%m/%d/%Y")
-            timecheck = await utils.TimeCheck('12:00am','12:15am')
-            if DEV_TOKEN != "False": timecheck = True
-            if timecheck == True:
-                # Get list of current events to check events against
-                #events = gc.get_events(datetime.today(), datetime.today() + timedelta(days=180))
-                #event_lst = list(events)
-                #str_event_lst = []
-                #for event in event_lst:
-                #    event = str(event).split(" - ")
-                #    sublst = event[0].split(" ")
-                #    sublst[1] = sublst[1].split("-")[0]
-                #    sublst[0] = sublst[0].split("-")
-                #    sublst[0] = str(sublst[0][1] + "/" + sublst[0][2] + "/" + sublst[0][0])
-                #    sublst[0] = await utils.ZeropadDatetime("D",sublst[0])
-                #    sublst[1] = sublst[1].split(":"); sublst[1] = str(sublst[1][0]) + ":" + str(sublst[1][1])
-                #    l = [event[1],sublst[0],sublst[1]]
-                #    print(l)
-                #    str_event_lst.append(l)
-                #print(events)
-                #print(event_lst)
-                #print(str_event_lst)
-                # Begin checking the spreadsheet for current events
-                opencloud_client = httpx.AsyncClient(
-                    auth=(OPEN_CLOUD_USERNAME, OPEN_CLOUD_APP_TOKEN),
-                    timeout=30.0,
-                )
-                
-                try:
-                    # existing PROPFIND-style sanity check, done ONCE per run
-                    base_url = OPEN_CLOUD_WEBDAV_URL.rstrip("/")
-                    precheck = await opencloud_client.request("PROPFIND", f"{base_url}/", headers={"Depth": "0"})
-                    if precheck.status_code in (401, 403):
-                        try:
-                            opencloud_client.auth = (OPEN_CLOUD_USERNAME, OPEN_CLOUD_APP_TOKEN)
-                        except RuntimeError as e:
-                            print(f"[iterate_events] OpenCloud auth unavailable this run: {e}")
-                except httpx.RequestError as e:
-                    print(f"[iterate_events] OpenCloud precheck failed (network): {e}")
-                x = 0; y = True
-                unf_evt = discord.Embed(title="Unfilled Events Eligible for Assigmnet",description=datetime.now().strftime("%m/%d/%Y"),url="https://docs.google.com/spreadsheets/d/1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/edit?usp=sharing")
-                wk_unf_evts = ""
-                wk_unf = 1
-                unf = False
-                while y == True:
-                    pause = 3
-                    x += 1
-                    print(x)
-                    try:
-                        date = str(wolfie_schedule.cell(f"B{x}").value)
-                        date = date.replace(" ","")
-                        try:
-                            mydate = await utils.ZeropadDatetime("D",str(date))
-                            dtdate = datetime.strptime(mydate,"%m/%d/%Y")
-                        except:
-                            dtdate = datetime.strptime("04/10/2002", "%m/%d/%Y")
-                            print("Not A Date")
-                        if datetime.strptime(today,"%m/%d/%Y") <= dtdate: # Works if the date of the event is after today
-                            title = wolfie_schedule.cell(f"C{x}").value
-                            location = wolfie_schedule.cell(f"D{x}").value
-                            stime = wolfie_schedule.cell(f"E{x}").value
-                            start_time = str(await utils.Convert24h(str(stime)))
-                            etime = wolfie_schedule.cell(f"F{x}").value
-                            end_time = str(await utils.Convert24h(str(etime)))
-                            wolfie = wolfie_schedule.cell(f"I{x}").value
-                            spotter = wolfie_schedule.cell(f"J{x}").value
-                            requestor = wolfie_schedule.cell(f"K{x}").value
-                            confirmed = wolfie_schedule.cell(f"M{x}").value
-                            additional_info = wolfie_schedule.cell(f"N{x}").value
-                            cal_created = wolfie_schedule.cell(f"P{x}").value
-                            signups = wolfie + " " + spotter
-                            signups = signups.replace(nl," ").split(" ")
-                            signups  = [i for i in signups if i]
-                            z = ""
-                            xx = len(signups)
-                            xxx = 0
-                            while xxx < xx:
-                                if xxx%2 == 0: z = z + signups[xxx] + " "
-                                elif xxx != xx - 1: z = z + signups[xxx] + ", "
-                                else: z = z + signups[xxx]
-                                xxx += 1
-                            signups = z
-                            print(signups)
-                            if confirmed == "--": confirm = "Yes"
-                            elif confirmed == "": confirm = "No"
-                            elif confirmed == "x": confirm = "No"
-                            elif "/" in confirmed: confirm = "Yes"
-                            else: confirm = "No" 
-                            description = f"Location: {location}{nl}{nl}Requestor: {requestor}{nl}{nl}Event is Confirmed: {confirm}{nl}{nl}Additional Notes: {additional_info}"
-                            #Begin to handle the events
-                            if cal_created.lower() == "": # The event has not been created yet
-                                pause = 11
-                                evt_str = await gcal.create_event(title,date,start_time,end_time,signups, description)
-                                embed = discord.Embed(title=title,description=f'Location: {location}',url="https://docs.google.com/spreadsheets/d/1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/edit?usp=sharing")
-                                embed.add_field(name="Event Date:",value=date)
-                                embed.add_field(name="Event Duration:",value=f'{start_time}-{end_time}')
-                                embed.add_field(name="Requestor Contact:",value=requestor,inline=False)
-                                if additional_info != "": embed.add_field(name="Additional Info:",value=additional_info,inline=False)
-                                embed.set_footer(text="Info subject to change. Acts as event creation reciept. Check spreadsheet for accurate info")
-                                sheetchan = bot.get_channel(902627884995321937)
-                                await sheetchan.send(embed=embed)
-                                wolfie_schedule.update_value(f"P{x}",evt_str)
-                                wolfie_schedule.update_value(f"Q{x}",f"{date}")
-                                wolfie_schedule.update_value(f"R{x}",start_time)
-                                wolfie_schedule.update_value(f"S{x}",wolfie)
-                                wolfie_schedule.update_value(f"T{x}",spotter)
-                                wolfie_schedule.update_value(f"U{x}",additional_info)
-                                wolfie_schedule.update_value(f"V{x}",confirmed)
-                            elif wolfie_schedule.cell(f"A{x}").value != "": #checks event that has already been created
-                                pause = 19
-                                try:
-                                    editevt = gc.get_event(wolfie_schedule.cell(f"P{x}").value)
-                                    edevt = editevt
-                                except:
-                                    try:
-                                        myolddate = await utils.ZeropadDatetime("D",str(date))
-                                        dtolddate = datetime.strptime(myolddate,"%m/%d/%Y")
-                                    except:
-                                        dtolddate = datetime.strptime("04/10/2002", "%m/%d/%Y")
-                                    editevt = gc.get_events(dtolddate - timedelta(days=1),dtolddate + timedelta(days=1),query=title,timezone="America/New_York")
-                                    m = 0
-                                    for event in editevt:
-                                        edevt = event
-                                        m += 1
-                                    if m == 0:
-                                        olddate = olddate.replace(" ","")
-                                        editevt = gc.get_events(dtolddate - timedelta(days=1),dtolddate + timedelta(days=1),query=title,timezone="America/New_York")
-                                        for event in editevt:
-                                            edevt = event
-                                    try:        
-                                        print(edevt)
-                                        print(edevt.id)
-                                        wolfie_schedule.update_value(f"P{x}",edevt.event_id)
-                                    except:
-                                        wolfie_schedule.update_value(f"P{x}","")
-                                        pause += 1
-                                        continue
-                                print(f"'{title}'")
-                                print(f"'{date}'")
-                                olddate = wolfie_schedule.cell(f"Q{x}").value
-                                date = date.replace(" ","")
-                                datechk = bool(wolfie_schedule.cell(f"Q{x}").value == date)
-                                startchk = bool(wolfie_schedule.cell(f"R{x}").value == start_time)
-                                wolfchk = bool(wolfie_schedule.cell(f"S{x}").value == wolfie)
-                                spotchk = bool(wolfie_schedule.cell(f"T{x}").value == spotter)
-                                addchk = bool(wolfie_schedule.cell(f"U{x}").value == additional_info)
-                                confchk = bool(wolfie_schedule.cell(f"V{x}").value == confirmed)
-                                chklst = [datechk, startchk, wolfchk, spotchk, addchk, confchk]
-                                z = 0
-                                edited = False
-    
-                                # --- Date / Time ---
-                                if not datechk or not startchk:
-                                    edevt.start = await utils.DateTimeCombine(date, start_time)
-                                    edevt.end = await utils.DateTimeCombine(date, end_time)
-                                    wolfie_schedule.update_value(f"Q{x}", date)
-                                    wolfie_schedule.update_value(f"R{x}", start_time)
-                                    edited = True
-                                
-                                
-                                # --- Location (Wolfie + Spotter → event.location) ---
-                                signups = signups.strip()
-                                
-                                if edevt.location != signups:
-                                    edevt.location = signups
-                                    wolfie_schedule.update_value(f"S{x}", wolfie)
-                                    wolfie_schedule.update_value(f"T{x}", spotter)
-                                    edited = True
-                                
-                                
-                                # --- Description (Location text + confirm + notes) ---
-                                new_description = (
-                                    f"Location: {location}{nl}{nl}"
-                                    f"Requestor: {requestor}{nl}{nl}"
-                                    f"Event is Confirmed: {confirm}{nl}{nl}"
-                                    f"Additional Notes: {additional_info}"
-                                )
-                                
-                                if edevt.description != new_description:
-                                    edevt.description = new_description
-                                    wolfie_schedule.update_value(f"U{x}", additional_info)
-                                    wolfie_schedule.update_value(f"V{x}", confirmed)
-                                    edited = True
-                                
-                                
-                                # --- Push Update Once ---
-                                if edited:
-                                    try:
-                                        gc.update_event(edevt)
-                                        print("Event Edited")
-                                    except:
-                                        print("EVENT COULD NOT BE UPDATED")
-                                print(edevt.start,edevt.start.tzinfo)
-                                if dtdate <= datetime.now() + timedelta(days=7):
-                                    desc = f"{date}: {start_time}-{end_time}"
-                                    if wolfie == "" and spotter == "": unf_evt.add_field(name=f'{title} - W & S Required',value=desc,inline=False)
-                                    elif wolfie == "": unf_evt.add_field(name=f'{title} - Wolfie Required',value=desc,inline=False)
-                                    elif spotter == "": unf_evt.add_field(name=f'{title} - Spotter Required',value=desc,inline=False)
-                                    if wolfie == "" or spotter == "": unf = True
-                                weekday = datetime.today().weekday()
-                                if  weekday == 6 and dtdate <= datetime.now() + timedelta(days=15) and (wolfie == "" or spotter == ""):
-                                    wkday = dtdate.weekday()
-                                    if wkday == 0: wkday = "Mo"
-                                    elif wkday == 1: wkday = "Tu"
-                                    elif wkday == 2: wkday = "We"
-                                    elif wkday == 3: wkday = "Th"
-                                    elif wkday == 4: wkday = "Fr"
-                                    elif wkday == 5: wkday = "Sa"
-                                    elif wkday == 6: wkday = "Su"
-                                    truncdat = dtdate.strftime("%m/%d")
-                                    sstime = stime.lower().replace(" ","")
-                                    eetime = etime.lower().replace(" ","")
-                                    if len(sstime) < 7: sstime = "0" + sstime
-                                    if len(eetime) < 7: eetime = "0" + eetime
-                                    evt = f"{wk_unf}. {wkday} {truncdat} @ {sstime} - {eetime} "
-                                    if wolfie == "" and spotter == "":evt = evt + "(1x W, 1x S)"
-                                    elif wolfie == "": evt = evt + "(1x W)"
-                                    elif spotter == "": evt = evt + "(1x S)"
-                                    evt = evt + nl
-                                    wk_unf_evts = wk_unf_evts + evt
-                                    wk_unf += 1
-                            if datetime.strptime(today,"%m/%d/%Y") + timedelta(days=1) == dtdate: #Creates event folder for photos/videos
-                                try:
-                                    description = additional_info.lower()
-                                except:
-                                    description = ""
-                                eventType = wolfie_schedule.cell(f"G{x}").value.lower()
-                                isCancelled = wolfie_schedule.cell(f"I{x}").value.lower()
-                                if "cancelled" in isCancelled or "no coverage" in isCancelled: evtType = "none"
-                                elif "off campus" in description or "off-campus" in description: evtType = "off_campus"
-                                elif "bb" in eventType or "football" in eventType or "senior night" in eventType: evtType = "sports_event"
-                                elif "meeting" in eventType or "tournament" in eventType or "uca" in eventType or "rehersal" in eventType or "practice" in eventType: evtType = "none"
-                                else: evtType = "on_campus"
-                                event_date = datetime.strftime(dtdate,"%Y/%m/%d")
-                                if evtType != "none": 
-                                    try:
-                                        await utils.createEventFolder(title, event_date, evtType, spotter, client=opencloud_client)
-                                    except Exception:
-                                        await utils.ErrorHandler(Exception, f"createEventFolder (event: {title}, row: {x})")
-                        elif dtdate != datetime.strptime("04/10/2002", "%m/%d/%Y") and datetime.strptime(today,"%m/%d/%Y") > dtdate: # Works if the event has already happened
-                            pause = 2
-                            sheet = await utils.GetAcademicYear()
-                            sheet = gsheet.worksheet_by_title(f'COMPLETED {sheet} EVENTS')
-                            shrow = int(sheet.cell("AD1").value)
-                            columns = ["a","b","c","d","e","f","g","i","j","k","l","m","n","o"]
-                            pause += 2
-                            for col in columns:
-                                if col == "k":
-                                    requester = wolfie_schedule.cell(f"{col}{x}").value
-                                    await asyncio.sleep(1)
-                                if col =="c":
-                                    event_name = wolfie_schedule.cell(f"{col}{x}").value
-                                    await asyncio.sleep(1)
-                                sheet.update_value(f"{col}{shrow}",wolfie_schedule.cell(f"{col}{x}").value)
-                                await asyncio.sleep(1)
-                            isCancelled = wolfie_schedule.cell(f"I{x}").value.lower()
-                            isCancelled = bool("cancelled" not in isCancelled and "no coverage" not in isCancelled)
-                            if "@" in requester and isCancelled:
-                                subject = f"Wolfie Satisfaction Form - {event_name}"
-                                requester_name = requester.split("@")[0].split(".")[0].capitalize()
-                                subject = subject.replace(" ","%20")
-                                email_date = dtdate.strftime("%Y-%m-%d")
-                                nl = '\n'
-                                event_reference = str(sheet.cell(f"BH{shrow}").value)
-                                form_link=f"https://docs.google.com/forms/d/e/1FAIpQLSdYB7Jc-cGcEVAMkK6kfEo1S5QAb1GxFsJTvolY6_3UexvaqQ/viewform?usp=pp_url&entry.708486352={event_name.replace(' ','%20')}&entry.1669706537={email_date}&entry.395191729={event_reference}"
-                                body = f"Hello {requester_name},%0D%0A%0D%0AWolfie had a lot of fun at {event_name}! If you have any events in the future that you would like Wolfie to attend, please put in a request (link in my signature).%0D%0A%0D%0AWe are always looking to improve how Wolfie does at events, so I was hoping you could fill out a brief survey on how Wolfie did! Any comments help us to make events better in the future! Please take the time to fill out this survey:%0D%0A%0D%0A{form_link}"
-                                body = body.replace("%0D%0A",nl)
-                                email_link = f"{body}"
-                                email_embed = discord.Embed(title=f"Wolfie Satisfaction Form Email - {event_name}",description=f"send to: {requester}")
-                                email_chan = bot.get_channel(1137056916032475186)
-                                await email_chan.send(embed=email_embed)
-                                await email_chan.send(email_link)
-                            wolfie_schedule.delete_rows(x)
-                            x -= 1
-                            #wolfie_schedule.update_dimensions_visibility(x,x,dimension='ROWS',hidden=True)
-                            print("Moved Row")
-                        elif wolfie_schedule.cell(f"A{x}").value == "" and wolfie_schedule.cell(f"A{x+1}").value == "": # figures out that the bot has reached the end of the dates to process
-                            pause = 3
-                            y = False
-                        print(f"{pause}s pause")
-                        await asyncio.sleep(pause)
-                    except Exception:
-                        await utils.ErrorHandler(Exception, f"iterate_events (row {x})")
-                        pause = 3  # fall back to a short pause instead of whatever the failure left `pause` as
-                chan = bot.get_channel(902627543864205342)
-                chan2 = bot.get_channel(1074749682414272652)
-                if unf == True: await chan2.send(embed=unf_evt)
-                if wk_unf > 1:
-                    wk_unf_embd = discord.Embed(title="Unfilled Events In The Coming Two Weeks",description=f"```{wk_unf_evts}```",url="https://docs.google.com/spreadsheets/d/1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/edit?usp=sharing")
-                    await chan2.send(embed=wk_unf_embd)
-                await chan.send("Event calendar is now up-to-date!")
-                await opencloud_client.aclose()
-                print("Search Completed")
-            else:
+            today_datetime = datetime.strptime(
+                today, "%m/%d/%Y"
+            )
+            timecheck = await utils.TimeCheck(
+                "12:00am", "12:15am"
+            )
+            if DEV_TOKEN != "False":
+                timecheck = True
+            if not timecheck:
                 print("Timecheck is False")
-        except Exception: await utils.ErrorHandler(Exception,"Main Loop (iterate_events)")
+                return
+            # ========================================================
+            # OPENCLOUD INITIALIZATION
+            # ========================================================
+            opencloud_client = httpx.AsyncClient(
+                auth=(
+                    OPEN_CLOUD_USERNAME,
+                    OPEN_CLOUD_APP_TOKEN
+                ),
+                timeout=30.0
+            )
+            try:
+                base_url = OPEN_CLOUD_WEBDAV_URL.rstrip("/")
+                precheck = await opencloud_client.request(
+                    "PROPFIND",
+                    f"{base_url}/",
+                    headers={"Depth": "0"}
+                )
+                if precheck.status_code in (401, 403):
+                    try:
+                        opencloud_client.auth = (
+                            OPEN_CLOUD_USERNAME,
+                            OPEN_CLOUD_APP_TOKEN
+                        )
+                    except RuntimeError as error:
+                        print(
+                            "[iterate_events] OpenCloud auth "
+                            f"unavailable: {error}"
+                        )
+            except httpx.RequestError as error:
+                print(
+                    "[iterate_events] OpenCloud precheck failed: "
+                    f"{error}"
+                )
+            # ========================================================
+            # READ SCHEDULE ONCE
+            # ========================================================
+            print("Reading schedule snapshot...")
+            schedule_rows = await sheets_read(
+                wolfie_schedule.get_all_values,
+                returnas="matrix",
+                include_tailing_empty=False
+            )
+            if not schedule_rows:
+                print("Schedule is empty.")
+                return
+            schedule_snapshot = [
+                pad_row(row)
+                for row in schedule_rows
+            ]
+            print(
+                f"Loaded {len(schedule_snapshot)} schedule rows."
+            )
+            # Original row numbers are preserved throughout the run.
+            rows_to_delete = []
+            completed_sheet = None
+            completed_next_row = None
+            # ========================================================
+            # NOTIFICATION INITIALIZATION
+            # ========================================================
+            unf_evt = discord.Embed(
+                title="Unfilled Events Eligible for Assignment",
+                description=today,
+                url=(
+                    "https://docs.google.com/spreadsheets/d/"
+                    "1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/"
+                    "edit?usp=sharing"
+                )
+            )
+            wk_unf_evts = ""
+            wk_unf = 1
+            unf = False
+            # ========================================================
+            # PROCESS SCHEDULE SNAPSHOT
+            # ========================================================
+            for index, original_row in enumerate(schedule_snapshot):
+                x = index + 1
+                row = pad_row(original_row)
+                try:
+                    # ------------------------------------------------
+                    # END-OF-DATA CHECK
+                    # ------------------------------------------------
+                    current_a = get_value(row, 0)
+                    next_a = ""
+                    if index + 1 < len(schedule_snapshot):
+                        next_a = get_value(
+                            schedule_snapshot[index + 1], 0
+                        )
+                    if current_a == "" and next_a == "":
+                        print(
+                            f"Reached end of schedule at row {x}."
+                        )
+                        break
+                    # ------------------------------------------------
+                    # READ VALUES FROM SNAPSHOT
+                    # ------------------------------------------------
+                    date = get_value(row, 1).replace(" ", "")
+                    try:
+                        normalized_date = (
+                            await utils.ZeropadDatetime(
+                                "D", date
+                            )
+                        )
+                        dtdate = datetime.strptime(
+                            normalized_date, "%m/%d/%Y"
+                        )
+                    except (ValueError, TypeError, IndexError):
+                        print(
+                            f"Row {x}: Not a valid event date."
+                        )
+                        continue
+                    title = get_value(row, 2)
+                    location = get_value(row, 3)
+                    stime = get_value(row, 4)
+                    etime = get_value(row, 5)
+                    event_type = get_value(row, 6)
+                    wolfie = get_value(row, 8)
+                    spotter = get_value(row, 9)
+                    requestor = get_value(row, 10)
+                    confirmed = get_value(row, 12)
+                    additional_info = get_value(row, 13)
+                    cal_created = get_value(row, 15)
+                    old_date = get_value(row, 16)
+                    old_start_time = get_value(row, 17)
+                    old_wolfie = get_value(row, 18)
+                    old_spotter = get_value(row, 19)
+                    old_additional_info = get_value(row, 20)
+                    old_confirmed = get_value(row, 21)
+                    start_time = str(
+                        await utils.Convert24h(stime)
+                    )
+                    end_time = str(
+                        await utils.Convert24h(etime)
+                    )
+                    # ------------------------------------------------
+                    # BUILD SIGNUPS STRING
+                    # ------------------------------------------------
+                    signups_list = (
+                        wolfie + " " + spotter
+                    ).replace(nl, " ").split(" ")
+                    signups_list = [
+                        value
+                        for value in signups_list
+                        if value
+                    ]
+                    signups = ""
+                    for signup_index, signup in enumerate(
+                        signups_list
+                    ):
+                        if signup_index % 2 == 0:
+                            signups += signup + " "
+                        elif signup_index != len(signups_list) - 1:
+                            signups += signup + ", "
+                        else:
+                            signups += signup
+                    signups = signups.strip()
+                    print(
+                        f"Processing row {x}: {title}"
+                    )
+                    # ------------------------------------------------
+                    # CONFIRMATION STATUS
+                    # ------------------------------------------------
+                    if confirmed == "--":
+                        confirm = "Yes"
+                    elif confirmed == "":
+                        confirm = "No"
+                    elif confirmed == "x":
+                        confirm = "No"
+                    elif "/" in confirmed:
+                        confirm = "Yes"
+                    else:
+                        confirm = "No"
+                    description = (
+                        f"Location: {location}{nl}{nl}"
+                        f"Requestor: {requestor}{nl}{nl}"
+                        f"Event is Confirmed: {confirm}{nl}{nl}"
+                        f"Additional Notes: {additional_info}"
+                    )
+                    # =================================================
+                    # FUTURE EVENTS
+                    # =================================================
+                    if dtdate >= today_datetime:
+                        # --------------------------------------------
+                        # NEW CALENDAR EVENT
+                        # --------------------------------------------
+                        if cal_created.strip() == "":
+                            evt_str = await create_calendar_event(
+                                title,
+                                date,
+                                start_time,
+                                end_time,
+                                signups,
+                                description
+                            )
+                            embed = discord.Embed(
+                                title=title,
+                                description=f"Location: {location}",
+                                url=(
+                                    "https://docs.google.com/spreadsheets/d/"
+                                    "1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/"
+                                    "edit?usp=sharing"
+                                )
+                            )
+                            embed.add_field(
+                                name="Event Date:",
+                                value=date
+                            )
+                            embed.add_field(
+                                name="Event Duration:",
+                                value=f"{start_time}-{end_time}"
+                            )
+                            embed.add_field(
+                                name="Requestor Contact:",
+                                value=requestor,
+                                inline=False
+                            )
+                            if additional_info != "":
+                                embed.add_field(
+                                    name="Additional Info:",
+                                    value=additional_info,
+                                    inline=False
+                                )
+                            embed.set_footer(
+                                text=(
+                                    "Info subject to change. Acts as event "
+                                    "creation receipt. Check spreadsheet "
+                                    "for accurate info."
+                                )
+                            )
+                            sheetchan = bot.get_channel(
+                                902627884995321937
+                            )
+                            await sheetchan.send(embed=embed)
+                            # P:V is one contiguous range.
+                            new_tracking_values = [
+                                evt_str,
+                                date,
+                                start_time,
+                                wolfie,
+                                spotter,
+                                additional_info,
+                                confirmed
+                            ]
+                            await sheets_write(
+                                wolfie_schedule.update_values,
+                                f"P{x}:V{x}",
+                                [new_tracking_values]
+                            )
+                            row[15:22] = new_tracking_values
+                        # --------------------------------------------
+                        # EXISTING CALENDAR EVENT
+                        # --------------------------------------------
+                        elif current_a != "":
+                            event_id = cal_created
+                            edevt = None
+                            try:
+                                edevt = await calendar_call(
+                                    gc.get_event,
+                                    event_id
+                                )
+                            except Exception as lookup_error:
+                                print(
+                                    f"Row {x}: Calendar ID lookup "
+                                    f"failed: {lookup_error}"
+                                )
+                                # Fallback: search by date and title.
+                                try:
+                                    lookup_date = datetime.strptime(
+                                        normalized_date,
+                                        "%m/%d/%Y"
+                                    )
+                                    def find_matching_events():
+                                        return list(
+                                            gc.get_events(
+                                                lookup_date - timedelta(days=1),
+                                                lookup_date + timedelta(days=1),
+                                                query=title,
+                                                timezone="America/New_York"
+                                            )
+                                        )
+                                    matching_events = await calendar_call(
+                                        find_matching_events
+                                    )
+                                    if matching_events:
+                                        edevt = matching_events[0]
+                                        event_id = edevt.event_id
+                                    else:
+                                        print(
+                                            f"Row {x}: No matching "
+                                            "Calendar event found."
+                                        )
+                                        await sheets_write(
+                                            wolfie_schedule.update_value,
+                                            f"P{x}",
+                                            ""
+                                        )
+                                        row[15] = ""
+                                        continue
+                                except Exception as fallback_error:
+                                    print(
+                                        f"Row {x}: Calendar fallback "
+                                        f"failed: {fallback_error}"
+                                    )
+                                    await sheets_write(
+                                        wolfie_schedule.update_value,
+                                        f"P{x}",
+                                        ""
+                                    )
+                                    row[15] = ""
+                                    continue
+                            # ----------------------------------------
+                            # COMPARE STORED TRACKING VALUES
+                            # ----------------------------------------
+                            datechk = old_date == date
+                            startchk = old_start_time == start_time
+                            wolfchk = old_wolfie == wolfie
+                            spotchk = old_spotter == spotter
+                            addchk = old_additional_info == additional_info
+                            confchk = old_confirmed == confirmed
+                            new_description = (
+                                f"Location: {location}{nl}{nl}"
+                                f"Requestor: {requestor}{nl}{nl}"
+                                f"Event is Confirmed: {confirm}{nl}{nl}"
+                                f"Additional Notes: {additional_info}"
+                            )
+                            edited = False
+                            # ----------------------------------------
+                            # DATE / TIME
+                            # ----------------------------------------
+                            desired_start = await utils.DateTimeCombine(
+                                date, start_time
+                            )
+                            desired_end = await utils.DateTimeCombine(
+                                date, end_time
+                            )
+                            if (
+                                not datechk
+                                or not startchk
+                                or edevt.start != desired_start
+                                or edevt.end != desired_end
+                            ):
+                                edevt.start = desired_start
+                                edevt.end = desired_end
+                                edited = True
+                            # ----------------------------------------
+                            # LOCATION / SIGNUPS
+                            # ----------------------------------------
+                            if edevt.location != signups:
+                                edevt.location = signups
+                                edited = True
+                            # ----------------------------------------
+                            # DESCRIPTION
+                            # ----------------------------------------
+                            if edevt.description != new_description:
+                                edevt.description = new_description
+                                edited = True
+                            # ----------------------------------------
+                            # UPDATE CALENDAR ONCE
+                            # ----------------------------------------
+                            calendar_sync_success = True
+                            if edited:
+                                try:
+                                    calendar_sync_success = (
+                                        await update_calendar_event_reliably(
+                                            event_id,
+                                            edevt,
+                                            desired_start,
+                                            desired_end,
+                                            signups,
+                                            new_description
+                                        )
+                                    )
+                                    if calendar_sync_success:
+                                        print(
+                                            f"Row {x}: Calendar event "
+                                            "updated and verified."
+                                        )
+                                    else:
+                                        print(
+                                            f"Row {x}: Calendar update "
+                                            "remains pending after retries; "
+                                            "tracking cells were not advanced."
+                                        )
+                                except Exception as update_error:
+                                    calendar_sync_success = False
+                                    print(
+                                        f"Row {x}: Calendar update failed "
+                                        f"permanently: {update_error}. "
+                                        "Tracking cells were not advanced."
+                                    )
+                            # ----------------------------------------
+                            # UPDATE TRACKING CELLS ONLY AFTER SYNC
+                            # ----------------------------------------
+                            new_tracking_values = [
+                                event_id,
+                                date,
+                                start_time,
+                                wolfie,
+                                spotter,
+                                additional_info,
+                                confirmed
+                            ]
+                            old_tracking_values = [
+                                cal_created,
+                                old_date,
+                                old_start_time,
+                                old_wolfie,
+                                old_spotter,
+                                old_additional_info,
+                                old_confirmed
+                            ]
+                            if (
+                                calendar_sync_success
+                                and new_tracking_values != old_tracking_values
+                            ):
+                                await sheets_write(
+                                    wolfie_schedule.update_values,
+                                    f"P{x}:V{x}",
+                                    [new_tracking_values]
+                                )
+                                row[15:22] = new_tracking_values
+                            # ----------------------------------------
+                            # UNFILLED EVENTS: NEXT 7 DAYS
+                            # ----------------------------------------
+                            if (
+                                dtdate
+                                <= datetime.now() + timedelta(days=7)
+                            ):
+                                desc = (
+                                    f"{date}: "
+                                    f"{start_time}-{end_time}"
+                                )
+                                if wolfie == "" and spotter == "":
+                                    unf_evt.add_field(
+                                        name=f"{title} - W & S Required",
+                                        value=desc,
+                                        inline=False
+                                    )
+                                elif wolfie == "":
+                                    unf_evt.add_field(
+                                        name=f"{title} - Wolfie Required",
+                                        value=desc,
+                                        inline=False
+                                    )
+                                elif spotter == "":
+                                    unf_evt.add_field(
+                                        name=f"{title} - Spotter Required",
+                                        value=desc,
+                                        inline=False
+                                    )
+                                if wolfie == "" or spotter == "":
+                                    unf = True
+                            # ----------------------------------------
+                            # WEEKLY UNFILLED EVENTS
+                            # ----------------------------------------
+                            weekday = datetime.today().weekday()
+                            if (
+                                weekday == 6
+                                and dtdate
+                                <= datetime.now() + timedelta(days=15)
+                                and (wolfie == "" or spotter == "")
+                            ):
+                                weekday_names = {
+                                    0: "Mo",
+                                    1: "Tu",
+                                    2: "We",
+                                    3: "Th",
+                                    4: "Fr",
+                                    5: "Sa",
+                                    6: "Su"
+                                }
+                                wkday = weekday_names[dtdate.weekday()]
+                                truncdat = dtdate.strftime("%m/%d")
+                                sstime = stime.lower().replace(" ", "")
+                                eetime = etime.lower().replace(" ", "")
+                                if len(sstime) < 7:
+                                    sstime = "0" + sstime
+                                if len(eetime) < 7:
+                                    eetime = "0" + eetime
+                                evt = (
+                                    f"{wk_unf}. {wkday} {truncdat} "
+                                    f"@ {sstime} - {eetime} "
+                                )
+                                if wolfie == "" and spotter == "":
+                                    evt += "(1x W, 1x S)"
+                                elif wolfie == "":
+                                    evt += "(1x W)"
+                                elif spotter == "":
+                                    evt += "(1x S)"
+                                wk_unf_evts += evt + nl
+                                wk_unf += 1
+                        # --------------------------------------------
+                        # TOMORROW: PHOTO FOLDER
+                        # --------------------------------------------
+                        if (
+                            today_datetime + timedelta(days=1)
+                            == dtdate
+                        ):
+                            description_lower = additional_info.lower()
+                            event_type_lower = event_type.lower()
+                            # Preserve the original cancellation
+                            # field behavior from the source function.
+                            is_cancelled = wolfie.lower()
+                            if (
+                                "cancelled" in is_cancelled
+                                or "no coverage" in is_cancelled
+                            ):
+                                evt_type = "none"
+                            elif (
+                                "off campus" in description_lower
+                                or "off-campus" in description_lower
+                            ):
+                                evt_type = "off_campus"
+                            elif (
+                                "bb" in event_type_lower
+                                or "football" in event_type_lower
+                                or "senior night" in event_type_lower
+                            ):
+                                evt_type = "sports_event"
+                            elif (
+                                "meeting" in event_type_lower
+                                or "tournament" in event_type_lower
+                                or "uca" in event_type_lower
+                                or "rehersal" in event_type_lower
+                                or "practice" in event_type_lower
+                            ):
+                                evt_type = "none"
+                            else:
+                                evt_type = "on_campus"
+                            event_date = dtdate.strftime(
+                                "%Y/%m/%d"
+                            )
+                            if evt_type != "none":
+                                try:
+                                    await utils.createEventFolder(
+                                        title,
+                                        event_date,
+                                        evt_type,
+                                        spotter,
+                                        client=opencloud_client
+                                    )
+                                except Exception:
+                                    await utils.ErrorHandler(
+                                        Exception,
+                                        (
+                                            "createEventFolder "
+                                            f"(event: {title}, row: {x})"
+                                        )
+                                    )
+                    # =================================================
+                    # COMPLETED EVENTS
+                    # =================================================
+                    elif dtdate < today_datetime:
+                        # --------------------------------------------
+                        # GET COMPLETED WORKSHEET
+                        # --------------------------------------------
+                        if completed_sheet is None:
+                            academic_year = (
+                                await utils.GetAcademicYear()
+                            )
+                            completed_sheet = (
+                                gsheet.worksheet_by_title(
+                                    f"COMPLETED {academic_year} EVENTS"
+                                )
+                            )
+                            completed_next_row = int(
+                                await sheets_read(
+                                    lambda: completed_sheet.cell(
+                                        "AD1"
+                                    ).value
+                                )
+                            )
+                        destination_row = completed_next_row
+                        # --------------------------------------------
+                        # COPY SOURCE DATA
+                        # --------------------------------------------
+                        # A:G and I:O are copied separately to avoid
+                        # overwriting column H.
+                        first_seven_columns = [
+                            get_value(row, i)
+                            for i in range(0, 7)
+                        ]
+                        last_seven_columns = [
+                            get_value(row, i)
+                            for i in range(8, 15)
+                        ]
+                        await sheets_write(
+                            completed_sheet.update_values,
+                            f"A{destination_row}:G{destination_row}",
+                            [first_seven_columns]
+                        )
+                        await sheets_write(
+                            completed_sheet.update_values,
+                            f"I{destination_row}:O{destination_row}",
+                            [last_seven_columns]
+                        )
+                        print(
+                            f"Row {x}: Copied to completed events "
+                            f"row {destination_row}."
+                        )
+                        # No requester emails or email-related
+                        # Discord notifications are generated.
+                        # Queue source row for deletion after all
+                        # snapshot rows have been processed.
+                        rows_to_delete.append(x)
+                        completed_next_row += 1
+                except Exception:
+                    await utils.ErrorHandler(
+                        Exception,
+                        f"iterate_events (row {x})"
+                    )
+                    # Leave failed rows in SCHEDULE.
+                    # They will be retried on the next run.
+            # ========================================================
+            # DELETE COMPLETED ROWS
+            # ========================================================
+            if rows_to_delete:
+                print(
+                    "Completed rows queued for deletion: "
+                    f"{sorted(rows_to_delete)}"
+                )
+                delete_groups = get_delete_groups(
+                    rows_to_delete
+                )
+                for start_row, number_of_rows in delete_groups:
+                    print(
+                        f"Deleting {number_of_rows} row(s) "
+                        f"starting at row {start_row}."
+                    )
+                    await sheets_write(
+                        wolfie_schedule.delete_rows,
+                        start_row,
+                        number_of_rows
+                    )
+                print(
+                    f"Deleted {len(rows_to_delete)} completed "
+                    "schedule rows."
+                )
+            # ========================================================
+            # SEND UNFILLED EVENT NOTIFICATIONS
+            # ========================================================
+            chan = bot.get_channel(
+                902627543864205342
+            )
+            chan2 = bot.get_channel(
+                1074749682414272652
+            )
+            if unf:
+                await chan2.send(embed=unf_evt)
+            if wk_unf > 1:
+                wk_unf_embd = discord.Embed(
+                    title="Unfilled Events In The Coming Two Weeks",
+                    description=f"```{wk_unf_evts}```",
+                    url=(
+                        "https://docs.google.com/spreadsheets/d/"
+                        "1n_zqs13W4IsMAAvnX12I-sFmKtS6tfTpI4_8dnym58Q/"
+                        "edit?usp=sharing"
+                    )
+                )
+                await chan2.send(embed=wk_unf_embd)
+            await chan.send(
+                "Event calendar is now up-to-date!"
+            )
+            print("Search Completed")
+        except Exception:
+            await utils.ErrorHandler(
+                Exception,
+                "Main Loop (iterate_events)"
+            )
+        finally:
+            if opencloud_client is not None:
+                try:
+                    await opencloud_client.aclose()
+                except Exception as close_error:
+                    print(
+                        "OpenCloud client close failed: "
+                        f"{close_error}"
+                    )
 
+    
     @tasks.loop(minutes=15)
     async def timeoff():
         try:
